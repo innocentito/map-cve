@@ -2,71 +2,36 @@
 
 set -e
 
-INSTALL_DIR="$HOME/.nmap-cve"
+NSE_DIR=""
 
-if [[ "$SHELL" == *zsh ]]; then
-    RC_FILE="$HOME/.zshrc"
-elif [[ "$SHELL" == *bash ]]; then
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        RC_FILE="$HOME/.bash_profile"
-    else
-        RC_FILE="$HOME/.bashrc"
-    fi
-else
-    echo "Unsupported shell: $SHELL"
-    exit 1
-fi
-
-if grep -q "# nmap-cve wrapper" "$RC_FILE" 2>/dev/null; then
-    echo "Already installed in $RC_FILE"
-    SKIP_FUNC=1
-fi
-
-mkdir -p "$INSTALL_DIR"
-cp nmap_cve.py "$INSTALL_DIR/"
-cp -r modules "$INSTALL_DIR/"
-
-if ! pip3 install --quiet -r requirements.txt 2>/dev/null; then
-    if ! pip3 install --quiet --user -r requirements.txt 2>/dev/null; then
-        echo "pip install failed (likely PEP 668 / externally-managed-environment)."
-        echo "Try one of:"
-        echo "  pipx install requests"
-        echo "  pip3 install --break-system-packages -r requirements.txt"
-        echo "  python3 -m venv ~/.nmap-cve/venv && ~/.nmap-cve/venv/bin/pip install -r requirements.txt"
-        exit 1
+NMAP_BIN=$(type -P nmap)
+if [ -n "$NMAP_BIN" ]; then
+    PREFIX=$(dirname "$(dirname "$NMAP_BIN")")
+    if [ -d "$PREFIX/share/nmap/scripts" ] && [ -w "$PREFIX/share/nmap/scripts" ]; then
+        NSE_DIR="$PREFIX/share/nmap/scripts"
     fi
 fi
 
-if [ -z "$SKIP_FUNC" ]; then
-    cat >> "$RC_FILE" << 'EOF'
-
-# nmap-cve wrapper
-nmap() {
-    local args=()
-    local has_cve=0
-    for a in "$@"; do
-        if [[ "$a" == "--cve" ]]; then
-            has_cve=1
-        else
-            args+=("$a")
+if [ -z "$NSE_DIR" ]; then
+    for candidate in \
+        "/opt/homebrew/share/nmap/scripts" \
+        "/usr/local/share/nmap/scripts" \
+        "/usr/share/nmap/scripts"; do
+        if [ -d "$candidate" ] && [ -w "$candidate" ]; then
+            NSE_DIR="$candidate"
+            break
         fi
     done
-
-    if [[ $has_cve -eq 1 ]]; then
-        local xml_file
-        xml_file=$(mktemp -t nmap_cve.XXXXXX)
-        command nmap "${args[@]}" -oX "$xml_file"
-        if [ -s "$xml_file" ]; then
-            python3 ~/.nmap-cve/nmap_cve.py "$xml_file"
-        else
-            echo "nmap did not produce XML output"
-        fi
-        rm -f "$xml_file"
-    else
-        command nmap "$@"
-    fi
-}
-EOF
 fi
 
-echo "Installed. Run: source $RC_FILE"
+if [ -z "$NSE_DIR" ]; then
+    NSE_DIR="$HOME/.nmap/scripts"
+    mkdir -p "$NSE_DIR"
+fi
+
+cp nvd-cve.nse "$NSE_DIR/"
+nmap --script-updatedb >/dev/null 2>&1 || true
+
+echo "Installed nvd-cve.nse to $NSE_DIR"
+echo "Usage: nmap -sV --script nvd-cve <target>"
+echo "Optional: export NVD_API_KEY=<your-key>   # raises rate limit 5/30s -> 50/30s"

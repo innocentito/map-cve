@@ -2,33 +2,55 @@
 
 set -e
 
-INSTALL_DIR="$HOME/.nmap-cve"
+candidates=()
 
-if [[ "$SHELL" == *zsh ]]; then
-    RC_FILE="$HOME/.zshrc"
-elif [[ "$SHELL" == *bash ]]; then
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        RC_FILE="$HOME/.bash_profile"
-    else
-        RC_FILE="$HOME/.bashrc"
+NMAP_BIN=$(type -P nmap)
+if [ -n "$NMAP_BIN" ]; then
+    PREFIX=$(dirname "$(dirname "$NMAP_BIN")")
+    candidates+=("$PREFIX/share/nmap/scripts/nvd-cve.nse")
+fi
+
+candidates+=(
+    "/opt/homebrew/share/nmap/scripts/nvd-cve.nse"
+    "/usr/local/share/nmap/scripts/nvd-cve.nse"
+    "/usr/share/nmap/scripts/nvd-cve.nse"
+    "$HOME/.nmap/scripts/nvd-cve.nse"
+)
+
+removed=0
+for candidate in "${candidates[@]}"; do
+    if [ -f "$candidate" ]; then
+        rm -f "$candidate"
+        echo "Removed $candidate"
+        removed=1
     fi
+done
+
+# Clean up legacy shell-wrapper install from previous versions, if present.
+if [ -d "$HOME/.nmap-cve" ]; then
+    rm -rf "$HOME/.nmap-cve"
+    echo "Removed legacy $HOME/.nmap-cve"
+fi
+for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
+    if [ -f "$rc" ] && grep -q "# nmap-cve wrapper" "$rc"; then
+        tmp=$(mktemp)
+        awk '
+            /^# nmap-cve wrapper$/ { pending = 0; skip = 1; next }
+            skip && /^}$/ { skip = 0; next }
+            skip { next }
+            /^$/ { pending++; next }
+            { while (pending-- > 0) print ""; pending = 0; print }
+            END { while (pending-- > 0) print ""; }
+        ' "$rc" > "$tmp"
+        mv "$tmp" "$rc"
+        echo "Removed legacy shell function from $rc"
+    fi
+done
+
+nmap --script-updatedb >/dev/null 2>&1 || true
+
+if [ "$removed" -eq 0 ]; then
+    echo "nvd-cve.nse not found in any known location"
 else
-    echo "Unsupported shell: $SHELL"
-    exit 1
+    echo "Uninstalled."
 fi
-
-if [ -d "$INSTALL_DIR" ]; then
-    rm -rf "$INSTALL_DIR"
-fi
-
-if [ -f "$RC_FILE" ] && grep -q "# nmap-cve wrapper" "$RC_FILE"; then
-    tmp=$(mktemp)
-    awk '
-        /^# nmap-cve wrapper$/ { skip=1 }
-        skip && /^}$/ { skip=0; next }
-        !skip { print }
-    ' "$RC_FILE" > "$tmp"
-    mv "$tmp" "$RC_FILE"
-fi
-
-echo "Uninstalled. Run: source $RC_FILE"
