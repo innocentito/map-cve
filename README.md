@@ -12,10 +12,14 @@ Output appears inline under each port in the normal nmap format:
 PORT   STATE SERVICE VERSION
 80/tcp open  http    Apache httpd 2.4.7
 | nvd-cve:
-|   CVE-2021-44224  HIGH  CVSS: 8.2
+|   5 of 23 vulnerabilities found for Apache httpd 2.4.7
+|
+|   [HIGH 8.2] CVE-2021-44224
 |     A crafted URI sent to httpd configured as a forward proxy...
-|     https://nvd.nist.gov/vuln/detail/CVE-2021-44224
-|_  showing 5 of 23 results
+|     -> https://nvd.nist.gov/vuln/detail/CVE-2021-44224
+|
+|   [MEDIUM 6.5] CVE-2021-40438
+|_    A crafted request uri-path can cause mod_proxy to forward...
 ```
 
 ## Install
