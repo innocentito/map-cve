@@ -11,7 +11,12 @@ Looks up CVEs for detected services against the NVD (National Vulnerability
 Database) API. Requires version detection (-sV).
 
 Uses CPE-based lookup when nmap provides a CPE, with a keyword-search
-fallback. Results are sorted by CVSS score and capped per service.
+fallback. Results are sorted by CVSS score and capped per service. Services
+without a detected version are skipped, because every CVE ever filed for the
+product would match.
+
+If NVD cannot be queried, the script says so in its output: no output means
+no CVEs were found, not that the lookup failed.
 
 Rate limits: 5/30s anonymous, 50/30s with an API key. Provide the key via
 either the NVD_API_KEY environment variable or
@@ -26,6 +31,8 @@ the same service detected on N hosts only costs one API call.
 -- @usage nmap -sV --script nvd-cve <target>
 -- @args nvd-cve.api-key  NVD API key (overrides NVD_API_KEY env var)
 -- @args nvd-cve.limit    Max CVEs to show per service (default 5)
+-- @args nvd-cve.api-url  Alternative API endpoint, e.g. an NVD mirror. The API
+--                        key is sent there too.
 --
 -- @output
 -- PORT   STATE SERVICE VERSION
@@ -33,12 +40,26 @@ the same service detected on N hosts only costs one API call.
 -- | nvd-cve:
 -- |   5 of 23 vulnerabilities found for Apache httpd 2.4.7
 -- |
+-- |   [CRITICAL 9.0] CVE-2021-40438
+-- |     A crafted request uri-path can cause mod_proxy to forward...
+-- |     -> https://nvd.nist.gov/vuln/detail/CVE-2021-40438
+-- |
 -- |   [HIGH 8.2] CVE-2021-44224
 -- |     A crafted URI sent to httpd configured as a forward proxy...
--- |     -> https://nvd.nist.gov/vuln/detail/CVE-2021-44224
--- |
--- |   [MEDIUM 6.5] CVE-2021-40438
--- |_    A crafted request uri-path can cause mod_proxy to forward...
+-- |_    -> https://nvd.nist.gov/vuln/detail/CVE-2021-44224
+--
+-- @xmloutput
+-- <elem key="service">Apache httpd 2.4.7</elem>
+-- <elem key="total">23</elem>
+-- <table key="cves">
+--   <table>
+--     <elem key="id">CVE-2021-40438</elem>
+--     <elem key="severity">CRITICAL</elem>
+--     <elem key="score">9.0</elem>
+--     <elem key="description">...</elem>
+--     <elem key="url">https://nvd.nist.gov/vuln/detail/CVE-2021-40438</elem>
+--   </table>
+-- </table>
 
 author = "innocentito"
 license = "Same as Nmap--See https://nmap.org/book/man-legal.html"
@@ -51,21 +72,38 @@ portrule = function(host, port)
   return v.product ~= nil and v.version ~= nil
 end
 
-local NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+local NVD_URL = stdnse.get_script_args("nvd-cve.api-url")
+                or "https://services.nvd.nist.gov/rest/json/cves/2.0"
 local DESC_MAX = 180
-local HTTP_TIMEOUT_MS = 15000
--- NVD pages results in publication order (oldest first), so sorting by CVSS
--- is only meaningful over the full result set. Fetch up to this many per
--- query; beyond that the response size stops being worth it.
-local FETCH_LIMIT = 200
+local HTTP_TIMEOUT_MS = 30000
+-- nmap's http library rejects bodies over 2 MB by default. NVD records often
+-- exceed 10 KB each, so a single page can be larger than that.
+local MAX_BODY_SIZE = 64 * 1024 * 1024
+-- NVD returns the oldest CVEs first, so sorting by CVSS is only meaningful over
+-- the full result set. Page through it up to MAX_RESULTS.
+local PAGE_SIZE = 500
+local MAX_RESULTS = 2000
+-- Seconds to wait before each retry of a throttled or failed request.
+local RETRY_DELAYS = { 10, 30 }
+-- After a request has used up its retries, fail fast for this many seconds
+-- instead of making every remaining service wait through the same outage.
+local COOLDOWN = 60
 
 local API_KEY = stdnse.get_script_args("nvd-cve.api-key") or os.getenv("NVD_API_KEY")
-local DEFAULT_LIMIT = tonumber(stdnse.get_script_args("nvd-cve.limit")) or 5
+if API_KEY == "" then API_KEY = nil end
+local LIMIT = math.max(1, math.floor(tonumber(stdnse.get_script_args("nvd-cve.limit")) or 5))
 local RATE_LIMIT = API_KEY and 50 or 5
 local RATE_WINDOW = 30
 
+-- nmap and NVD name some vendors differently. Both names are queried.
+local CPE_ALIASES = {
+  ["igor_sysoev:nginx"] = "f5:nginx",
+  ["mysql:mysql"] = "oracle:mysql",
+}
+
 local function registry()
-  nmap.registry["nvd-cve"] = nmap.registry["nvd-cve"] or { times = {}, cache = {} }
+  nmap.registry["nvd-cve"] = nmap.registry["nvd-cve"]
+                             or { times = {}, cache = {}, down_until = 0 }
   return nmap.registry["nvd-cve"]
 end
 
@@ -84,49 +122,55 @@ local function throttle()
   end
 end
 
-local function fetch(qs)
-  throttle()
-  local opts = { timeout = HTTP_TIMEOUT_MS, header = {} }
-  if API_KEY then opts.header["apiKey"] = API_KEY end
+-- Returns the decoded page, or nil and an error message.
+local function fetch_page(qs)
+  local reg = registry()
+  local err
+  for attempt = 1, #RETRY_DELAYS + 1 do
+    if os.time() < reg.down_until then
+      return nil, reg.down_reason
+    end
+    throttle()
+    local opts = {
+      timeout = HTTP_TIMEOUT_MS,
+      max_body_size = MAX_BODY_SIZE,
+      no_cache = true,
+      header = {},
+    }
+    if API_KEY then opts.header["apiKey"] = API_KEY end
 
-  local response = http.get_url(NVD_URL .. "?" .. qs, opts)
-  if not response then
-    stdnse.debug1("NVD request failed (no response)")
-    return nil
+    local response = http.get_url(NVD_URL .. "?" .. qs, opts)
+    local status = response and response.status
+    if status == 200 and response.body then
+      local ok, data = json.parse(response.body)
+      if ok and type(data) == "table" then return data end
+      err = "invalid JSON in response"
+    elseif status then
+      -- NVD explains errors (such as an invalid API key) in this header.
+      local message = response.header and response.header["message"]
+      err = "HTTP " .. status .. (message and message ~= "" and " - " .. message or "")
+      if status ~= 403 and status ~= 429 and status < 500 then
+        stdnse.debug1("NVD request failed: %s", err)
+        return nil, err
+      end
+    else
+      err = "no response"
+    end
+    stdnse.debug1("NVD request failed (attempt %d): %s", attempt, err)
+    if RETRY_DELAYS[attempt] then stdnse.sleep(RETRY_DELAYS[attempt]) end
   end
-  if response.status ~= 200 or not response.body then
-    stdnse.debug1("NVD returned status %s", tostring(response.status))
-    return nil
-  end
-
-  local ok, data = json.parse(response.body)
-  if not ok then
-    stdnse.debug1("NVD response was not valid JSON")
-    return nil
-  end
-  return data
-end
-
-local function http_query(qs)
-  local cache = registry().cache
-  if cache[qs] then return cache[qs] end
-
-  -- Script instances yield during HTTP; without a lock, every instance that
-  -- checks the cache before the first response lands would fire the same
-  -- request. Only successful responses are cached, so failures get retried.
-  local mutex = nmap.mutex("nvd-cve:" .. qs)
-  mutex "lock"
-  if not cache[qs] then
-    cache[qs] = fetch(qs)
-  end
-  mutex "done"
-  return cache[qs]
+  reg.down_until = os.time() + COOLDOWN
+  reg.down_reason = err
+  return nil, err
 end
 
 local function shorten(text)
   text = (text or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
   if #text <= DESC_MAX then return text end
-  return text:sub(1, DESC_MAX - 1) .. "..."
+  local cut = DESC_MAX - 3
+  -- Do not cut through a multi-byte UTF-8 character.
+  while cut > 0 and (text:byte(cut + 1) & 0xC0) == 0x80 do cut = cut - 1 end
+  return text:sub(1, cut) .. "..."
 end
 
 local function split_colon(s)
@@ -137,153 +181,286 @@ local function split_colon(s)
   return parts
 end
 
-local function cpe22_to_23(cpe22)
-  local body = cpe22:gsub("^cpe:/", "")
-  local parts = split_colon(body)
-  while #parts < 11 do parts[#parts+1] = "*" end
-  return "cpe:2.3:" .. table.concat(parts, ":")
+-- Splits a version into numbers and words: "7.4p1" -> {7, 4, "p", 1}
+local function tokenize(version)
+  local tokens = {}
+  for digits, word in version:lower():gmatch("(%d*)(%a*)") do
+    if digits ~= "" then tokens[#tokens+1] = tonumber(digits) end
+    if word ~= "" then tokens[#tokens+1] = word end
+  end
+  return tokens
 end
 
--- Conservative version filter for keyword-search results: returns true if
--- the CVE either has a version range (we trust it covers our version) or
--- mentions the exact version string in a cpeMatch criteria.
+local PRERELEASE = { alpha = true, beta = true, dev = true, pre = true, preview = true, rc = true }
+
+-- Order of a token relative to others: pre-release < end of string < word < number
+local function rank(token)
+  if token == nil then return 1 end
+  if type(token) == "number" then return 3 end
+  return PRERELEASE[token] and 0 or 2
+end
+
+-- Returns -1, 0 or 1. Trailing zeros are ignored, so 1.0 equals 1.0.0.
+local function compare_versions(a, b)
+  local ta, tb = tokenize(a), tokenize(b)
+  for i = 1, math.max(#ta, #tb) do
+    local x, y = ta[i], tb[i]
+    if x == nil and type(y) == "number" then x = 0 end
+    if y == nil and type(x) == "number" then y = 0 end
+    if x ~= y then
+      local rx, ry = rank(x), rank(y)
+      if rx ~= ry then return rx < ry and -1 or 1 end
+      return x < y and -1 or 1
+    end
+  end
+  return 0
+end
+
+-- Reduces nmap's version text to one comparable version: "9.2p1 Debian 2" ->
+-- "9.2p1". Returns nil for ranges such as "3.X - 4.X" or "5.0 or later".
+local function clean_version(version)
+  if not version or version:find(" - ", 1, true) or version:find("or later", 1, true) then
+    return nil
+  end
+  local v = version:match("^[vV]?(%d[%w%.%-_+~]*)")
+  if not v or v:lower():find("%.x") then return nil end
+  return v
+end
+
+local function match_covers(m, version)
+  if m.vulnerable == false then return false end
+  local from_inc, from_exc = m.versionStartIncluding, m.versionStartExcluding
+  local to_inc, to_exc = m.versionEndIncluding, m.versionEndExcluding
+  if from_inc or from_exc or to_inc or to_exc then
+    return not ((from_inc and compare_versions(version, from_inc) < 0)
+             or (from_exc and compare_versions(version, from_exc) <= 0)
+             or (to_inc and compare_versions(version, to_inc) > 0)
+             or (to_exc and compare_versions(version, to_exc) >= 0))
+  end
+  -- cpe:2.3:part:vendor:product:version:update:...
+  local parts = split_colon((m.criteria or ""):gsub("\\:", "_"):gsub("\\", ""))
+  local cpe_version, update = parts[6], parts[7]
+  if cpe_version == "*" then return true end
+  if not cpe_version or cpe_version == "" or cpe_version == "-" then return false end
+  if update and update ~= "" and update ~= "*" and update ~= "-"
+     and compare_versions(version, cpe_version .. update) == 0 then
+    return true
+  end
+  return compare_versions(version, cpe_version) == 0
+end
+
+-- Version filter for keyword-search results. CVEs that NVD has not analysed
+-- yet have no configurations; they are kept, since their description matched.
 local function version_matches(cve, version)
-  if not version or version == "" then return true end
-  local criteria = {}
+  local seen = false
   for _, cfg in ipairs(cve.configurations or {}) do
     for _, node in ipairs(cfg.nodes or {}) do
       for _, m in ipairs(node.cpeMatch or {}) do
-        if m.versionStartIncluding or m.versionStartExcluding
-           or m.versionEndIncluding or m.versionEndExcluding then
-          return true
-        end
-        if m.criteria then criteria[#criteria+1] = m.criteria end
+        seen = true
+        if match_covers(m, version) then return true end
       end
     end
   end
-  if #criteria == 0 then return true end
-  local needle1 = ":" .. version .. ":"
-  local needle2 = ":" .. version
-  for _, c in ipairs(criteria) do
-    if c:find(needle1, 1, true) or c:sub(-#needle2) == needle2 then
-      return true
+  return not seen
+end
+
+-- v3 is preferred over v4 so that scores within a list stay comparable.
+local METRICS = { "cvssMetricV31", "cvssMetricV30", "cvssMetricV40", "cvssMetricV2" }
+
+local function get_cvss(cve)
+  for _, name in ipairs(METRICS) do
+    local list = (cve.metrics or {})[name]
+    if list and list[1] then
+      local metric = list[1]
+      for _, m in ipairs(list) do
+        if m.type == "Primary" then metric = m break end
+      end
+      local data = metric.cvssData or {}
+      if data.baseScore then
+        return data.baseScore, data.baseSeverity or metric.baseSeverity
+      end
     end
   end
-  return false
 end
 
-local function parse_results(data, version)
-  local out = {}
-  for _, v in ipairs(data.vulnerabilities or {}) do
-    local cve = v.cve
-    if cve and version_matches(cve, version) then
-      local desc = ""
-      for _, d in ipairs(cve.descriptions or {}) do
-        if d.lang == "en" then
-          desc = d.value or ""
-          break
-        end
+local function get_description(cve)
+  local list = cve.descriptions or {}
+  for _, d in ipairs(list) do
+    if d.lang == "en" then return d.value or "" end
+  end
+  return list[1] and list[1].value or ""
+end
+
+-- Fetches all pages of a query. Returns a result table:
+--   cves     matching CVEs
+--   error    message if a request failed (cves may then be incomplete)
+--   skipped  number of CVEs not examined because of MAX_RESULTS
+local function run_query(qs, version)
+  local result = { cves = {}, skipped = 0 }
+  local start, total = 0, nil
+  repeat
+    local data, err = fetch_page(("%s&resultsPerPage=%d&startIndex=%d"):format(qs, PAGE_SIZE, start))
+    if not data then
+      result.error = err
+      break
+    end
+    for _, v in ipairs(data.vulnerabilities or {}) do
+      local cve = v.cve
+      if cve and cve.vulnStatus ~= "Rejected"
+         and (not version or version_matches(cve, version)) then
+        local score, severity = get_cvss(cve)
+        result.cves[#result.cves+1] = {
+          id = cve.id,
+          score = score,
+          severity = severity,
+          description = shorten(get_description(cve)),
+        }
       end
-      if desc == "" and cve.descriptions and cve.descriptions[1] then
-        desc = cve.descriptions[1].value or ""
+    end
+    start = start + PAGE_SIZE
+    if not total then
+      total = data.totalResults or 0
+      if total > MAX_RESULTS then
+        -- Too many: after the first page, continue with the newest ones.
+        result.skipped = total - MAX_RESULTS
+        start = start + result.skipped
       end
-      local score, severity
-      local m = cve.metrics or {}
-      local v3 = (m.cvssMetricV31 and m.cvssMetricV31[1])
-                 or (m.cvssMetricV30 and m.cvssMetricV30[1])
-      if v3 then
-        score = v3.cvssData.baseScore
-        severity = v3.cvssData.baseSeverity
-      elseif m.cvssMetricV2 and m.cvssMetricV2[1] then
-        local mm = m.cvssMetricV2[1]
-        score = mm.cvssData and mm.cvssData.baseScore
-        severity = mm.baseSeverity
-      end
-      out[#out+1] = {
-        id = cve.id,
-        description = desc,
-        score = score,
-        severity = severity,
-      }
+    end
+  until start >= total
+  return result
+end
+
+local function query(qs, version)
+  local cache = registry().cache
+  local key = qs .. "|" .. (version or "")
+  if cache[key] then return cache[key] end
+
+  -- Script instances yield during HTTP; without a lock, every instance that
+  -- checks the cache before the first response lands would fire the same
+  -- request. Only complete results are cached, so failures get retried.
+  local mutex = nmap.mutex("nvd-cve:" .. key)
+  mutex "lock"
+  local result = cache[key]
+  if not result then
+    result = run_query(qs, version)
+    if not result.error then cache[key] = result end
+  end
+  mutex "done"
+  return result
+end
+
+-- Picks the CPE describing the service itself. nmap may also list the
+-- operating system, whose CVEs do not belong to this port.
+local function pick_cpe(cpes)
+  for _, cpe in ipairs(cpes or {}) do
+    if cpe:find("^cpe:/a:") then return cpe end
+  end
+end
+
+-- Turns an nmap CPE (2.2 URI) into virtualMatchString values, one per known
+-- vendor name. Returns nil if neither the CPE nor nmap provides a version.
+local function match_strings(cpe, version)
+  local parts = split_colon((cpe:gsub("^cpe:/", "")))
+  for i, p in ipairs(parts) do
+    p = p:gsub("%%(%x%x)", function(hex) return string.char(tonumber(hex, 16)) end)
+    parts[i] = p:gsub("%s", "_"):gsub("[^%w%._%-]", "\\%0")
+  end
+  local product = (parts[2] or "") .. ":" .. (parts[3] or "")
+  local ver = parts[4]
+  if not ver or ver == "" or ver == "*" or ver == "-" then
+    ver = version and version:gsub("[^%w%._%-]", "\\%0")
+  end
+  if not ver then return nil end
+  local out = { ("cpe:2.3:a:%s:%s"):format(product, ver) }
+  if CPE_ALIASES[product] then
+    table.insert(out, 1, ("cpe:2.3:a:%s:%s"):format(CPE_ALIASES[product], ver))
+  end
+  return out
+end
+
+-- Merges src into dst, dropping duplicate CVE IDs.
+local function merge(dst, src)
+  for _, c in ipairs(src.cves) do
+    if not dst.seen[c.id] then
+      dst.seen[c.id] = true
+      dst.cves[#dst.cves+1] = c
     end
   end
-  table.sort(out, function(a, b) return (a.score or 0) > (b.score or 0) end)
-  -- When NVD returned the full result set, the post-filter count is the
-  -- honest total; otherwise totalResults (pre-filter) is the best we have.
-  local total = data.totalResults or #out
-  if total <= #(data.vulnerabilities or {}) then total = #out end
-  return out, total
-end
-
-local function truncate(list, n)
-  for i = #list, n + 1, -1 do list[i] = nil end
-  return list
-end
-
-local function lookup_by_cpe(cpe, limit)
-  local cpe23 = cpe:sub(1, 5) == "cpe:/" and cpe22_to_23(cpe) or cpe
-  local parts = split_colon(cpe23)
-  local take = {}
-  for i = 1, math.min(6, #parts) do take[i] = parts[i] end
-  local match = table.concat(take, ":")
-  local qs = "virtualMatchString=" .. url.escape(match)
-             .. "&resultsPerPage=" .. tostring(FETCH_LIMIT)
-  local data = http_query(qs)
-  if not data then return {}, 0 end
-  -- virtualMatchString already filters by version, so don't double-filter.
-  local cves, total = parse_results(data, nil)
-  return truncate(cves, limit), total
-end
-
-local function lookup_by_keyword(product, version, limit)
-  local qs = "keywordSearch=" .. url.escape(product .. " " .. version)
-             .. "&resultsPerPage=" .. tostring(FETCH_LIMIT)
-  local data = http_query(qs)
-  if not data then return {}, 0 end
-  local cves, total = parse_results(data, version)
-  return truncate(cves, limit), total
+  dst.error = dst.error or src.error
+  dst.skipped = dst.skipped + src.skipped
 end
 
 action = function(host, port)
   local v = port.version or {}
   local product = v.product or ""
-  local version = v.version or ""
-  local cpe = ""
-  if v.cpe and #v.cpe > 0 then cpe = v.cpe[1] end
+  local version = clean_version(v.version)
+  local cpe = pick_cpe(v.cpe)
 
-  if cpe == "" and (product == "" or version == "") then
-    return nil
+  local svc = product ~= "" and product or cpe
+  if not svc then return nil end
+  if v.version and v.version ~= "" then svc = svc .. " " .. v.version end
+
+  local matches = cpe and match_strings(cpe, version)
+  if not matches and not (product ~= "" and version) then
+    if not cpe then return nil end
+    return ("No exact version detected for %s, CVE lookup skipped"):format(svc)
   end
 
-  local cves, total = {}, 0
-  if cpe ~= "" then
-    cves, total = lookup_by_cpe(cpe, DEFAULT_LIMIT)
+  local result = { cves = {}, seen = {}, skipped = 0 }
+  for _, m in ipairs(matches or {}) do
+    -- virtualMatchString already filters by version.
+    merge(result, query("virtualMatchString=" .. url.escape(m)))
   end
-  if #cves == 0 and product ~= "" and version ~= "" then
-    cves, total = lookup_by_keyword(product, version, DEFAULT_LIMIT)
+  if #result.cves == 0 and product ~= "" and version then
+    merge(result, query("keywordSearch=" .. url.escape(product .. " " .. version), version))
   end
 
-  if #cves == 0 then return nil end
+  local cves, total = result.cves, #result.cves
+  if total == 0 and not result.error then return nil end
 
-  local svc = product ~= "" and product or "unknown"
-  if version ~= "" then svc = svc .. " " .. version end
+  table.sort(cves, function(a, b)
+    local sa, sb = a.score or 0, b.score or 0
+    if sa ~= sb then return sa > sb end
+    return a.id > b.id
+  end)
 
+  local out = stdnse.output_table()
   local lines = {}
-  if total > #cves then
-    lines[#lines+1] = string.format("%d of %d vulnerabilities found for %s", #cves, total, svc)
-  else
-    lines[#lines+1] = string.format("%d vulnerabilities found for %s", #cves, svc)
+  out.service = svc
+  if result.error then
+    out.error = "NVD lookup failed: " .. result.error
+    lines[#lines+1] = ("ERROR: NVD lookup for %s failed (%s)"):format(svc, result.error)
+    lines[#lines+1] = total > 0 and "Results below are incomplete."
+                      or "This does not mean that there are no vulnerabilities."
   end
-  lines[#lines+1] = ""
-  for i, c in ipairs(cves) do
-    local sev = c.severity or "UNKNOWN"
-    local score = c.score and tostring(c.score) or "?"
-    lines[#lines+1] = string.format("[%s %s] %s", sev, score, c.id)
-    lines[#lines+1] = "  " .. shorten(c.description)
-    lines[#lines+1] = "  -> https://nvd.nist.gov/vuln/detail/" .. c.id
-    if i < #cves then
+  if result.skipped > 0 then
+    out.skipped = result.skipped
+    lines[#lines+1] = ("Note: %d older CVEs were not examined"):format(result.skipped)
+  end
+  out.total = total
+
+  if total > 0 then
+    local shown = math.min(total, LIMIT)
+    local count = shown < total and ("%d of %d"):format(shown, total) or tostring(total)
+    lines[#lines+1] = ("%s %s found for %s"):format(
+      count, total == 1 and "vulnerability" or "vulnerabilities", svc)
+    out.cves = {}
+    for i = 1, shown do
+      local c = cves[i]
+      local link = "https://nvd.nist.gov/vuln/detail/" .. c.id
+      local entry = stdnse.output_table()
+      entry.id = c.id
+      entry.severity = c.severity or "UNKNOWN"
+      entry.score = c.score and ("%.1f"):format(c.score) or "?"
+      entry.description = c.description
+      entry.url = link
+      out.cves[i] = entry
+
       lines[#lines+1] = ""
+      lines[#lines+1] = ("[%s %s] %s"):format(entry.severity, entry.score, c.id)
+      lines[#lines+1] = "  " .. c.description
+      lines[#lines+1] = "  -> " .. link
     end
   end
-  return "\n" .. table.concat(lines, "\n")
+  return out, "\n" .. table.concat(lines, "\n")
 end
