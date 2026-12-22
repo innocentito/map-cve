@@ -54,6 +54,10 @@ end
 local NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
 local DESC_MAX = 180
 local HTTP_TIMEOUT_MS = 15000
+-- NVD pages results in publication order (oldest first), so sorting by CVSS
+-- is only meaningful over the full result set. Fetch up to this many per
+-- query; beyond that the response size stops being worth it.
+local FETCH_LIMIT = 200
 
 local API_KEY = stdnse.get_script_args("nvd-cve.api-key") or os.getenv("NVD_API_KEY")
 local DEFAULT_LIMIT = tonumber(stdnse.get_script_args("nvd-cve.limit")) or 5
@@ -80,10 +84,7 @@ local function throttle()
   end
 end
 
-local function http_query(qs)
-  local cache = registry().cache
-  if cache[qs] then return cache[qs] end
-
+local function fetch(qs)
   throttle()
   local opts = { timeout = HTTP_TIMEOUT_MS, header = {} }
   if API_KEY then opts.header["apiKey"] = API_KEY end
@@ -103,9 +104,23 @@ local function http_query(qs)
     stdnse.debug1("NVD response was not valid JSON")
     return nil
   end
-
-  cache[qs] = data
   return data
+end
+
+local function http_query(qs)
+  local cache = registry().cache
+  if cache[qs] then return cache[qs] end
+
+  -- Script instances yield during HTTP; without a lock, every instance that
+  -- checks the cache before the first response lands would fire the same
+  -- request. Only successful responses are cached, so failures get retried.
+  local mutex = nmap.mutex("nvd-cve:" .. qs)
+  mutex "lock"
+  if not cache[qs] then
+    cache[qs] = fetch(qs)
+  end
+  mutex "done"
+  return cache[qs]
 end
 
 local function shorten(text)
@@ -163,15 +178,22 @@ local function parse_results(data, version)
     local cve = v.cve
     if cve and version_matches(cve, version) then
       local desc = ""
-      if cve.descriptions and cve.descriptions[1] then
+      for _, d in ipairs(cve.descriptions or {}) do
+        if d.lang == "en" then
+          desc = d.value or ""
+          break
+        end
+      end
+      if desc == "" and cve.descriptions and cve.descriptions[1] then
         desc = cve.descriptions[1].value or ""
       end
       local score, severity
       local m = cve.metrics or {}
-      if m.cvssMetricV31 and m.cvssMetricV31[1] then
-        local d = m.cvssMetricV31[1].cvssData
-        score = d.baseScore
-        severity = d.baseSeverity
+      local v3 = (m.cvssMetricV31 and m.cvssMetricV31[1])
+                 or (m.cvssMetricV30 and m.cvssMetricV30[1])
+      if v3 then
+        score = v3.cvssData.baseScore
+        severity = v3.cvssData.baseSeverity
       elseif m.cvssMetricV2 and m.cvssMetricV2[1] then
         local mm = m.cvssMetricV2[1]
         score = mm.cvssData and mm.cvssData.baseScore
@@ -186,7 +208,16 @@ local function parse_results(data, version)
     end
   end
   table.sort(out, function(a, b) return (a.score or 0) > (b.score or 0) end)
-  return out, data.totalResults or 0
+  -- When NVD returned the full result set, the post-filter count is the
+  -- honest total; otherwise totalResults (pre-filter) is the best we have.
+  local total = data.totalResults or #out
+  if total <= #(data.vulnerabilities or {}) then total = #out end
+  return out, total
+end
+
+local function truncate(list, n)
+  for i = #list, n + 1, -1 do list[i] = nil end
+  return list
 end
 
 local function lookup_by_cpe(cpe, limit)
@@ -196,19 +227,21 @@ local function lookup_by_cpe(cpe, limit)
   for i = 1, math.min(6, #parts) do take[i] = parts[i] end
   local match = table.concat(take, ":")
   local qs = "virtualMatchString=" .. url.escape(match)
-             .. "&resultsPerPage=" .. tostring(limit)
+             .. "&resultsPerPage=" .. tostring(FETCH_LIMIT)
   local data = http_query(qs)
   if not data then return {}, 0 end
   -- virtualMatchString already filters by version, so don't double-filter.
-  return parse_results(data, nil)
+  local cves, total = parse_results(data, nil)
+  return truncate(cves, limit), total
 end
 
 local function lookup_by_keyword(product, version, limit)
   local qs = "keywordSearch=" .. url.escape(product .. " " .. version)
-             .. "&resultsPerPage=" .. tostring(limit)
+             .. "&resultsPerPage=" .. tostring(FETCH_LIMIT)
   local data = http_query(qs)
   if not data then return {}, 0 end
-  return parse_results(data, version)
+  local cves, total = parse_results(data, version)
+  return truncate(cves, limit), total
 end
 
 action = function(host, port)

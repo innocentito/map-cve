@@ -65,9 +65,9 @@ Or pass it per-scan with `--script-args nvd-cve.api-key=...`.
 2. The script reads `port.version.product / version / cpe`
 3. If a CPE is present, queries NVD with `virtualMatchString` (precise prefix match)
 4. Otherwise falls back to keyword search `product+version`
-5. Sorts results by CVSS score, caps at 5 per service
+5. Fetches up to 200 matches, sorts them by CVSS score, shows the top 5 per service
 6. **Rate limiting** uses a sliding window shared across all script instances via `nmap.registry`
-7. **Response caching** dedupes identical queries — if 50 hosts run Apache 2.4.7, NVD is hit once
+7. **Response caching** dedupes identical queries — if 50 hosts run Apache 2.4.7, NVD is hit once (a per-query mutex prevents duplicate in-flight requests)
 
 ## Why not just use `--script vulners`?
 
