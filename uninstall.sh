@@ -4,7 +4,7 @@ set -e
 
 candidates=()
 
-NMAP_BIN=$(type -P nmap)
+NMAP_BIN=$(type -P nmap || true)
 if [ -n "$NMAP_BIN" ]; then
     PREFIX=$(dirname "$(dirname "$NMAP_BIN")")
     candidates+=("$PREFIX/share/nmap/scripts/nvd-cve.nse")
@@ -42,7 +42,8 @@ for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile"; do
             { while (pending-- > 0) print ""; pending = 0; print }
             END { while (pending-- > 0) print ""; }
         ' "$rc" > "$tmp"
-        mv "$tmp" "$rc"
+        cat "$tmp" > "$rc"   # keeps permissions and symlinks
+        rm -f "$tmp"
         echo "Removed legacy shell function from $rc"
     fi
 done

@@ -2,10 +2,14 @@
 
 set -e
 
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
 NSE_DIR=""
 
-NMAP_BIN=$(type -P nmap)
-if [ -n "$NMAP_BIN" ]; then
+NMAP_BIN=$(type -P nmap || true)
+if [ -z "$NMAP_BIN" ]; then
+    echo "Warning: nmap not found in PATH, install it before using the script" >&2
+else
     PREFIX=$(dirname "$(dirname "$NMAP_BIN")")
     if [ -d "$PREFIX/share/nmap/scripts" ] && [ -w "$PREFIX/share/nmap/scripts" ]; then
         NSE_DIR="$PREFIX/share/nmap/scripts"
@@ -29,7 +33,7 @@ if [ -z "$NSE_DIR" ]; then
     mkdir -p "$NSE_DIR"
 fi
 
-cp nvd-cve.nse "$NSE_DIR/"
+cp "$SCRIPT_DIR/nvd-cve.nse" "$NSE_DIR/"
 nmap --script-updatedb >/dev/null 2>&1 || true
 
 echo "Installed nvd-cve.nse to $NSE_DIR"
